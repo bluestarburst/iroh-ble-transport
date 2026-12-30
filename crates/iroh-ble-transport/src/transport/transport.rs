@@ -50,6 +50,9 @@ pub const BLE_TRANSPORT_ID: u64 = 0x42_4C_45;
 /// [`BleTransportBuilder::connected_idle_deadline`].
 pub const DEFAULT_CONNECTED_IDLE_DEADLINE: Duration = Duration::from_secs(45);
 
+/// Datagrams accepted in one transmit. Matches the batch limit in noq's driver.
+const MAX_BATCH_SEGMENTS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
+
 const IROH_SERVICE_UUID: Uuid = uuid!("69726f01-8e45-4c2c-b3a5-331f3098b5c2");
 const IROH_C2P_CHAR_UUID: Uuid = uuid!("69726f02-8e45-4c2c-b3a5-331f3098b5c2");
 const IROH_P2C_CHAR_UUID: Uuid = uuid!("69726f03-8e45-4c2c-b3a5-331f3098b5c2");
@@ -1195,8 +1198,11 @@ impl CustomEndpoint for BleEndpoint {
         self.sender.clone()
     }
 
+    /// Iroh applies the smallest limit of any installed transport to every
+    /// path, so a limit of one here would also turn off batching for UDP and
+    /// relay paths. `BleSender` queues each packet of a batch on its own.
     fn max_transmit_segments(&self) -> NonZeroUsize {
-        NonZeroUsize::MIN
+        MAX_BATCH_SEGMENTS
     }
 
     // TODO(#4): when a peer restarts mid-session, the new inbound
@@ -1287,17 +1293,34 @@ impl std::fmt::Debug for BleSender {
     }
 }
 
-impl CustomSender for BleSender {
-    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        addr.id() == BLE_TRANSPORT_ID && addr.data().len() == TOKEN_LEN
+/// Queue each datagram of a batch with `send`.
+///
+/// Once one datagram is queued, a later failure ends the batch without an
+/// error. Reporting it would make a retrying caller send the first datagrams
+/// twice; QUIC recovers the rest as lost packets.
+fn send_each_datagram(
+    contents: &[u8],
+    segment_size: Option<usize>,
+    mut send: impl FnMut(&[u8]) -> Poll<io::Result<()>>,
+) -> Poll<io::Result<()>> {
+    let segment_size = segment_size.unwrap_or(contents.len()).max(1);
+    for (index, datagram) in contents.chunks(segment_size).enumerate() {
+        match send(datagram) {
+            Poll::Ready(Ok(())) => {}
+            _ if index > 0 => break,
+            blocked => return blocked,
+        }
     }
+    Poll::Ready(Ok(()))
+}
 
-    fn poll_send(
+impl BleSender {
+    fn poll_send_datagrams(
         &self,
         cx: &mut Context<'_>,
         dst: &CustomAddr,
-        _src: Option<&CustomAddr>,
-        transmit: &Transmit<'_>,
+        contents: &[u8],
+        segment_size: Option<usize>,
     ) -> Poll<io::Result<()>> {
         let token = match parse_token_addr(dst) {
             Ok(t) => t,
@@ -1358,15 +1381,26 @@ impl CustomSender for BleSender {
         let snap = self.snapshots.load();
         let state = snap.peer_states.get(&device_id);
         let tx_gen = state.map_or(0, |s| s.tx_gen);
-        let len = transmit.contents.len();
-        tracing::trace!(device = %device_id, %stable_id, len, "BleSender::poll_send");
-        let cmd = PeerCommand::SendDatagram {
-            device_id,
-            target_endpoint,
-            tx_gen,
-            datagram: Bytes::copy_from_slice(transmit.contents),
-            waker: cx.waker().clone(),
-        };
+        tracing::trace!(
+            device = %device_id,
+            %stable_id,
+            len = contents.len(),
+            ?segment_size,
+            "BleSender::poll_send"
+        );
+        send_each_datagram(contents, segment_size, |datagram| {
+            let cmd = PeerCommand::SendDatagram {
+                device_id: device_id.clone(),
+                target_endpoint,
+                tx_gen,
+                datagram: Bytes::copy_from_slice(datagram),
+                waker: cx.waker().clone(),
+            };
+            self.poll_queue(cmd, datagram.len(), cx.waker())
+        })
+    }
+
+    fn poll_queue(&self, cmd: PeerCommand, len: usize, waker: &Waker) -> Poll<io::Result<()>> {
         match self.inbox.try_send(cmd) {
             Ok(()) => {
                 self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -1376,7 +1410,7 @@ impl CustomSender for BleSender {
                 // Park our waker before re-checking try_send, so the actor's
                 // post-pop drain wakes us if it raced our first try_send.
                 // Each concurrent sender gets its own slot — no clobbering.
-                self.inbox_capacity_wakers.lock().push(cx.waker().clone());
+                self.inbox_capacity_wakers.lock().push(waker.clone());
                 match self.inbox.try_send(cmd) {
                     Ok(()) => {
                         self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -1394,6 +1428,22 @@ impl CustomSender for BleSender {
                 "transport shut down",
             ))),
         }
+    }
+}
+
+impl CustomSender for BleSender {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        addr.id() == BLE_TRANSPORT_ID && addr.data().len() == TOKEN_LEN
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        dst: &CustomAddr,
+        _src: Option<&CustomAddr>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_datagrams(cx, dst, transmit.contents, transmit.segment_size)
     }
 }
 
@@ -2069,6 +2119,34 @@ mod tests {
         assert!(wakers.lock().is_empty(), "drain must clear the list");
     }
 
+    #[test]
+    fn a_batch_is_sent_as_separate_datagrams_in_order() {
+        let mut sent = Vec::new();
+        let result = send_each_datagram(b"aaabbbc", Some(3), |datagram| {
+            sent.push(datagram.to_vec());
+            Poll::Ready(Ok(()))
+        });
+        assert!(matches!(result, Poll::Ready(Ok(()))));
+        assert_eq!(sent, [&b"aaa"[..], b"bbb", b"c"]);
+    }
+
+    #[test]
+    fn a_batch_blocked_partway_is_not_offered_again() {
+        let mut room = 2;
+        let mut send = |_: &[u8]| {
+            if room == 0 {
+                return Poll::Pending;
+            }
+            room -= 1;
+            Poll::Ready(Ok(()))
+        };
+        assert!(matches!(
+            send_each_datagram(b"1234", Some(1), &mut send),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(send_each_datagram(b"5", None, &mut send).is_pending());
+    }
+
     #[cfg(feature = "testing")]
     #[tokio::test]
     async fn resolve_poll_send_and_start_data_pipe_preserve_reserved_token_after_scan_hint_flip() {
@@ -2076,18 +2154,6 @@ mod tests {
         use crate::transport::peer::{ChannelHandle, ConnectPath, PeerAction};
         use crate::transport::registry::{Registry, SnapshotMaps};
         use crate::transport::test_util::MockBleInterface;
-
-        fn test_transmit(contents: &[u8]) -> Transmit<'_> {
-            // iroh 0.98 keeps `ecn` private but `poll_send` only reads the
-            // public payload fields. Mirror the current layout in tests so the
-            // real `BleSender::poll_send` path can still be exercised.
-            unsafe {
-                std::mem::transmute::<
-                    (Option<noq_udp::EcnCodepoint>, &[u8], Option<usize>),
-                    Transmit<'_>,
-                >((None, contents, None))
-            }
-        }
 
         let routing = Arc::new(Routing::new());
         let lookup = BleAddressLookup {
@@ -2115,9 +2181,8 @@ mod tests {
         let token = extract_token(&mut stream, &mut cx);
         let reserved_id = StableConnId::from_raw(token);
 
-        let transmit = test_transmit(b"hello");
         assert!(matches!(
-            CustomSender::poll_send(&sender, &mut cx, &token_custom_addr(token), None, &transmit),
+            sender.poll_send_datagrams(&mut cx, &token_custom_addr(token), b"hello", None),
             Poll::Ready(Ok(()))
         ));
 
@@ -2134,6 +2199,10 @@ mod tests {
         });
 
         let send_cmd = inbox_rx.recv().await.expect("SendDatagram queued");
+        assert!(matches!(
+            &send_cmd,
+            PeerCommand::SendDatagram { datagram, .. } if datagram.as_ref() == b"hello"
+        ));
         let start_actions = reg.handle(send_cmd);
         assert!(matches!(
             start_actions.as_slice(),
